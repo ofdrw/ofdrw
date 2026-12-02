@@ -1,6 +1,7 @@
 package org.ofdrw.converter.pdf.font;
 
 import org.apache.commons.io.IOUtils;
+import org.ofdrw.converter.FontLoader;
 import org.ofdrw.converter.font.TrueTypeFont;
 import org.ofdrw.core.text.font.CT_Font;
 import org.ofdrw.reader.ResourceLocator;
@@ -12,7 +13,6 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -216,31 +216,18 @@ public final class FontSelectorImpl implements FontSelector {
                 return found;
             }
         }
-        // 2) 按衬线/非衬线、粗体、斜体的方位回退
-        List<String> candidates = new ArrayList<>();
-        if (serif) {
-            candidates.add("serif/SimSun.ttf");
-            candidates.add("serif/NotoSerifCJK-Regular.ttc");
-        } else {
-            candidates.add("truetype/wqy/wqy-microhei.ttc");
-            candidates.add("truetype/arphic/uming.ttc");
-            candidates.add("truetype/dejavu/DejaVuSans.ttf");
-        }
+        // 4) 按衬线/非衬线、粗体、斜体的方位回退：候选为字体文件名主干，由各平台系统字体目录统一查找
+        String[] candidates = serif
+                ? new String[]{"simsun", "NotoSerifCJK-Regular", "SourceHanSerifSC-Regular"}
+                : new String[]{"wqy-microhei", "uming", "DejaVuSans", "simhei", "NotoSansCJK-Regular"};
         for (String candidate : candidates) {
-            Path path = Paths.get("/usr/share/fonts").resolve(candidate);
-            if (Files.isRegularFile(path)) {
-                return path;
+            Path found = matchByName(candidate, bold, italic);
+            if (found != null) {
+                return found;
             }
         }
         return null;
     }
-
-    /**
-     * 系统字体目录（含 WSL 挂载的 Windows 字体目录）
-     */
-    private static final String[] SYSTEM_FONT_ROOTS = {
-            "/usr/share/fonts", "/usr/local/share/fonts", "/mnt/c/Windows/Fonts",
-            "/Library/Fonts", "C:/Windows/Fonts"};
 
     /**
      * 常见中文字族名到字体文件名的别名表
@@ -330,9 +317,7 @@ public final class FontSelectorImpl implements FontSelector {
      */
     private static Path matchByName(String name, boolean bold, boolean italic) {
         String lower = name.toLowerCase();
-        String[] roots = SYSTEM_FONT_ROOTS;
-        for (String root : roots) {
-            Path dir = Paths.get(root);
+        for (Path dir : FontLoader.getSystemFontDirs()) {
             if (!Files.isDirectory(dir)) {
                 continue;
             }
@@ -354,7 +339,7 @@ public final class FontSelectorImpl implements FontSelector {
                     return found;
                 }
             } catch (IOException | RuntimeException e) {
-                logger.debug("扫描系统字体目录失败：{}", root, e);
+                logger.debug("扫描系统字体目录失败：{}", dir, e);
             }
         }
         return null;

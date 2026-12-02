@@ -56,31 +56,23 @@ public final class FontLoader {
      */
     private final Map<Pattern, String> similarFontReplaceRegexMapping = new ConcurrentHashMap<>();
 
-    private static final String DEFAULT_FONT_DIR_MAC = "/System/Library/Fonts";
-    private static final String DEFAULT_FONT_DIR_WINDOWS = "C:/Windows/Fonts";
-    private static final String DEFAULT_FONT_DIR_LINUX = "/usr/share/fonts";
-
     /**
-     * Linux 下除默认目录外还会尝试扫描的常见中文字体目录
-     * <p>
-     * 目录不存在时自动跳过，不影响既有环境；如需扩展可自行调用
-     * {@link #scanFontDir(File)} 追加字体目录后再调用 {@link #init()} 之外的字体加载接口。
+     * 字体集合路径中的索引分隔符，如 {@code NotoSansCJK-Regular.ttc#2}
      */
     private static final String TTC_INDEX_SEPARATOR = "#";
 
-    private static final String[] LINUX_EXTRA_FONT_DIRS = {
-            "/usr/share/fonts/opentype/noto",
-            "/usr/local/share/fonts",
-            "/usr/share/wine/fonts",
-            "/opt/share/fonts"
-    };
+    /**
+     * 无法从环境变量取得 Windows 安装目录时使用的兜底字体目录
+     */
+    private static final String WINDOWS_FALLBACK_FONT_DIR = "C:/Windows/Fonts";
 
     /**
-     * 用于判断字体能否覆盖中文的常用汉字码位，单位：Unicode 码位
+     * 用于判断字体能否覆盖中文的常用简体汉字码位，单位：Unicode 码位
      * <p>
-     * 同时覆盖简体与繁体常用字，避免把只含部分汉字的字体误判为可用的中文字体。
+     * 只探测简体常用字：简体文档的默认字体无需覆盖繁体字形；
+     * 仅含繁体字形的字体由 {@link #supportsChinese(TrueTypeFont)} 的字体名判断兜底。
      */
-    private static final char[] CJK_PROBE_CHARS = {'中', '国', '文', '字', '体', '測', '試'};
+    private static final char[] CJK_PROBE_CHARS = {'中', '国', '文', '字', '体', '测', '试'};
 
     /**
      * 默认字体选择的优先族名顺序
@@ -232,29 +224,103 @@ public final class FontLoader {
         return getInstance();
     }
 
+    /**
+     * 获取当前操作系统的系统字体目录与用户字体目录
+     * <p>
+     * Windows 的系统盘不一定是 C 盘，因此优先取 {@code WINDIR}/{@code SystemRoot}，都不可用时才回退
+     * {@link #WINDOWS_FALLBACK_FONT_DIR}；用户字体目录优先取 {@code LOCALAPPDATA}，
+     * 避免用 {@code user.name} 拼接路径（用户名与用户目录名可能不一致）。
+     * 返回的目录可能不存在，扫描时由 {@link #scanFontDir(Path)} 跳过。
+     *
+     * @return 待扫描的字体目录，按优先级排列
+     */
+    public static List<Path> getSystemFontDirs() {
+        List<Path> dirs = new ArrayList<>();
+        if (OSinfo.isWindows()) {
+            String windowsDir = env("WINDIR");
+            if (windowsDir == null || windowsDir.isEmpty()) {
+                windowsDir = env("SystemRoot");
+            }
+            if (windowsDir == null || windowsDir.isEmpty()) {
+                dirs.add(Paths.get(WINDOWS_FALLBACK_FONT_DIR));
+            } else {
+                dirs.add(Paths.get(windowsDir, "Fonts"));
+            }
+            String localAppData = env("LOCALAPPDATA");
+            if (localAppData != null && !localAppData.isEmpty()) {
+                dirs.add(Paths.get(localAppData, "Microsoft", "Windows", "Fonts"));
+            }
+            Path userHome = userHomePath();
+            if (userHome != null) {
+                dirs.add(userHome.resolve("AppData").resolve("Local")
+                        .resolve("Microsoft").resolve("Windows").resolve("Fonts"));
+            }
+            return dirs;
+        }
+        if (OSinfo.isMacOS() || OSinfo.isMacOSX()) {
+            dirs.add(Paths.get("/System/Library/Fonts"));
+            dirs.add(Paths.get("/Library/Fonts"));
+            Path userHome = userHomePath();
+            if (userHome != null) {
+                dirs.add(userHome.resolve("Library").resolve("Fonts"));
+            }
+            return dirs;
+        }
+        if (OSinfo.isLinux()) {
+            dirs.add(Paths.get("/usr/share/fonts"));
+            dirs.add(Paths.get("/usr/local/share/fonts"));
+            dirs.add(Paths.get("/usr/share/fonts/opentype/noto"));
+            dirs.add(Paths.get("/usr/share/wine/fonts"));
+            dirs.add(Paths.get("/opt/share/fonts"));
+            // WSL 环境把 Windows 字体挂载在该目录，目录不存在时自动跳过
+            dirs.add(Paths.get("/mnt/c/Windows/Fonts"));
+            Path userHome = userHomePath();
+            if (userHome != null) {
+                dirs.add(userHome.resolve(".fonts"));
+                dirs.add(userHome.resolve(".local").resolve("share").resolve("fonts"));
+            }
+            return dirs;
+        }
+        // 其他 Unix 系统：尝试通用目录
+        dirs.add(Paths.get("/usr/share/fonts"));
+        dirs.add(Paths.get("/usr/local/share/fonts"));
+        return dirs;
+    }
+
+    /**
+     * 获取当前用户主目录
+     *
+     * @return 用户主目录；系统属性缺失时返回 null
+     */
+    private static Path userHomePath() {
+        String home = System.getProperty("user.home");
+        if (home == null || home.isEmpty()) {
+            return null;
+        }
+        return Paths.get(home);
+    }
+
+    /**
+     * 读取环境变量
+     *
+     * @param name 环境变量名
+     * @return 环境变量值；未设置或受安全策略限制时返回 null
+     */
+    private static String env(String name) {
+        try {
+            return System.getenv(name);
+        } catch (SecurityException e) {
+            return null;
+        }
+    }
+
     /*
      * 加载默认字体
      * 加载系统字体
      * */
     public void init() {
-        String username = System.getProperties().getProperty("user.name");
-        if (OSinfo.isWindows()) {
-            scanFontDir(new File(DEFAULT_FONT_DIR_WINDOWS));
-            // 扫描用户字体目录
-            scanFontDir(new File(String.format("C:\\Users\\%s\\AppData\\Local\\Microsoft\\Windows\\Fonts", username)));
-        } else if (OSinfo.isMacOS()) {
-            scanFontDir(new File(DEFAULT_FONT_DIR_MAC));
-        } else if (OSinfo.isMacOSX()) {
-            scanFontDir(new File(DEFAULT_FONT_DIR_MAC));
-            scanFontDir(new File(String.format("/Users/%s/Library/Fonts/", username)));
-        } else if (OSinfo.isLinux()) {
-            scanFontDir(new File(DEFAULT_FONT_DIR_LINUX));
-            // 常见的中文字体安装位置（仅在目录存在时扫描，不存在则跳过，不影响既有环境）
-            for (String dir : LINUX_EXTRA_FONT_DIRS) {
-                scanFontDir(new File(dir));
-            }
-            scanFontDir(new File(String.format("/home/%s/.fonts/", username)));
-            scanFontDir(new File(String.format("/home/%s/.local/share/fonts/", username)));
+        for (Path dir : getSystemFontDirs()) {
+            scanFontDir(dir);
         }
 
         addAliasMapping("小标宋体", "方正小标宋简体");
@@ -334,7 +400,7 @@ public final class FontLoader {
      * @throws IOException 字体数据无法解析
      */
     private static TrueTypeFont parseFontAt(byte[] buf, int ttcIndex) throws IOException {
-        if (buf != null && buf.length >= 4 && buf[0] == 't' && buf[1] == 't' && buf[2] == 'c' && buf[3] == 'f') {
+        if (isTrueTypeCollection(buf)) {
             TrueTypeCollection ttc = new TrueTypeCollection().parse(new MemoryTTFDataStream(buf));
             int fonts = ttc.getNumFonts();
             if (fonts > 0) {
@@ -952,6 +1018,17 @@ public final class FontLoader {
             log.warn("字体 " + absPath + " 加载失败，将使用相似字体替换，原因: " + e.getMessage(), e);
         }
         return null;
+    }
+
+    /**
+     * 判断字体数据是否为字体集合（TTC）
+     *
+     * @param buf 字体数据
+     * @return true 表示数据以 {@code ttcf} 标记开头
+     */
+    private static boolean isTrueTypeCollection(byte[] buf) {
+        return buf != null && buf.length >= 4
+                && buf[0] == 't' && buf[1] == 't' && buf[2] == 'c' && buf[3] == 'f';
     }
 
 

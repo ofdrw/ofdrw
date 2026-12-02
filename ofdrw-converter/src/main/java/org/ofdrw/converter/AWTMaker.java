@@ -53,6 +53,7 @@ import org.ofdrw.core.signatures.appearance.StampAnnot;
 import org.ofdrw.core.text.CT_CGTransform;
 import org.ofdrw.core.text.TextCode;
 import org.ofdrw.core.text.font.CT_Font;
+import org.ofdrw.font.EmbeddedFont;
 import org.ofdrw.reader.OFDReader;
 import org.ofdrw.reader.PageInfo;
 import org.ofdrw.reader.ResourceManage;
@@ -90,16 +91,6 @@ import java.util.*;
  * @since 2021-05-06 23:00:01
  */
 public abstract class AWTMaker {
-
-    /**
-     * Unicode 回退时优先使用的无衬线中文字体（路径可带 {@code #TTC索引}）。
-     * 仅当内嵌字体无效或没有 cmap 时使用，避免影响正常内嵌/系统字体。
-     */
-    private static final String[] CJK_SANS_FALLBACK_PATHS = {
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#2",
-            "/mnt/c/Windows/Fonts/simhei.ttf"
-    };
-
 
     private final Logger logger = LoggerFactory.getLogger(this.getClass());
 
@@ -1293,20 +1284,13 @@ public abstract class AWTMaker {
             // 无 cmap，继续使用默认字体
         }
         /*
-         * 替换字体优先选用无衬线中文字体：PDF 参照中的 PingFangSC-Regular 属于无衬线体，
+         * 替换字体优先选用内嵌的无衬线中文字体：PDF 参照中的 PingFangSC-Regular 属于无衬线体，
          * 若退回宋体/衬线体会让补绘文字的笔画宽度与字面尺寸偏差变大。
-         * 该偏好只用于无效内嵌字体/无 cmap 字体的 Unicode 回退，不影响正常字体加载。
+         * 内嵌字体由 ofdrw-font 模块随 jar 分发，不依赖操作系统字体目录。
          */
-        for (String path : CJK_SANS_FALLBACK_PATHS) {
-            try {
-                TrueTypeFont fallback = FontLoader.getInstance().loadExternalFont(
-                        path, "Noto Sans CJK SC", "NotoSansCJKsc-Regular");
-                if (fallback != null && fallback.getUnicodeCmapLookup() != null) {
-                    return fallback;
-                }
-            } catch (Exception ignored) {
-                // 当前候选不可用时继续尝试下一个
-            }
+        TrueTypeFont embedded = EmbeddedFont.fallback();
+        if (embedded != null) {
+            return embedded;
         }
         TrueTypeFont fallback = FontLoader.getInstance().loadDefaultFont();
         return fallback == null ? font : fallback;
