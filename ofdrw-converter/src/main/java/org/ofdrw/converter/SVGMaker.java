@@ -2,8 +2,10 @@ package org.ofdrw.converter;
 
 import org.apache.batik.anim.dom.SVGDOMImplementation;
 import org.apache.batik.dom.GenericDOMImplementation;
+import org.apache.batik.svggen.SVGGeneratorContext;
 import org.apache.batik.svggen.SVGGraphics2D;
 import org.apache.batik.svggen.SVGGraphics2DIOException;
+import org.ofdrw.converter.svg.SVGGradientExtensionHandler;
 import org.ofdrw.core.basicType.ST_Box;
 import org.ofdrw.reader.OFDReader;
 import org.ofdrw.reader.PageInfo;
@@ -77,8 +79,10 @@ public class SVGMaker extends AWTMaker {
         // Create an instance of org.w3c.dom.Document.
         Document document = domImpl.createDocument(SVGDOMImplementation.SVG_NAMESPACE_URI, "svg", null);
 
-        // Create an instance of the SVG Generator.
-        SVGGraphics2D svgGenerator = new SVGGraphics2D(document);
+        // Create an instance of the SVG Generator. 自定义扩展补齐 Batik 不支持的多色标渐变。
+        SVGGeneratorContext generatorContext = SVGGeneratorContext.createDefault(document);
+        generatorContext.setExtensionHandler(new SVGGradientExtensionHandler());
+        SVGGraphics2D svgGenerator = new SVGGraphics2D(generatorContext, false);
         svgGenerator.setSVGCanvasSize(new Dimension(pageWidthPixel, pageHeightPixel));
         // 先铺页面底色，再绘制内容；null 表示保持透明，便于印章等场景单独使用
         if (backgroundColor != null) {
