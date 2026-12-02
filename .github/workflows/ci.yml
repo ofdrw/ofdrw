@@ -17,6 +17,9 @@ jobs:
   build:
     name: Build and Test (JDK 8)
     runs-on: ubuntu-latest
+    container:
+      # 固定 JDK 8 与 Maven 版本，避免运行器环境差异影响测试
+      image: maven:3.9-eclipse-temurin-8
     permissions:
       contents: read
 
@@ -24,12 +27,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up JDK 8
-        uses: actions/setup-java@v4
-        with:
-          java-version: '8'
-          distribution: 'temurin'
-          cache: 'maven'
+      # 图片导出测试需要渲染中文字形，安装 CJK 字体后渲染结果不再依赖运行器默认字体
+      - name: Install CJK fonts
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends fonts-noto-cjk
 
       # 根 pom 已关闭 skipTests，测试默认执行；gpg 签名绑定在 verify 阶段，
       # 此处跳过签名，仅做编译、单元测试与打包验证（不发布）

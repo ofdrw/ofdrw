@@ -31,6 +31,12 @@ jobs:
 
       # 发布前的质量门禁：编译、测试、打包、签名依次执行，
       # 任一环节失败即中断，不会进入发布步骤。
+      # 测试包含中文渲染用例，安装 CJK 字体避免依赖运行器默认字体。
+      - name: Install CJK fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
       # 多模块工程在 package/verify/deploy 阶段必须带 -am：兄弟模块（如 ofdrw-gv）
       # 需先安装到本地仓库，否则会去 Central 解析尚未发布的同版本构件而失败。
       # Javadoc 由 javadoc:jar（attach-javadocs）在 package 中生成，无需单独调用
