@@ -13,6 +13,7 @@ import org.ofdrw.converter.pdf.render.text.OfdBox;
 import org.ofdrw.converter.pdf.render.text.OfdText;
 import org.ofdrw.converter.pdf.render.text.OfdTextAdapter;
 import org.ofdrw.converter.pdf.render.text.TextLayout;
+import org.ofdrw.converter.pdf.render.text.TextLayoutSupport;
 import org.ofdrw.converter.pdf.render.text.TextLayoutEngine;
 import org.ofdrw.core.basicStructure.pageObj.layer.block.TextObject;
 import org.ofdrw.core.text.text.Weight;
@@ -259,20 +260,7 @@ public final class TextRendererImpl implements TextRenderer {
      * @return 缩放后的布局（无 CTM 时原样返回）
      */
     private static TextLayout elementPositions(OfdText text, TextLayout layout) {
-        if (text.getCtm() == null || layout.isEmpty()) {
-            return layout;
-        }
-        AffineMatrix ctm = CoordSystem.fromCtm(text.getCtm());
-        OfdBox box = text.getBoundary();
-        double bx = box == null ? 0 : box.getX();
-        double by = box == null ? 0 : box.getY();
-        List<TextLayout.PlacedGlyph> glyphs = new ArrayList<>(layout.getGlyphs().size());
-        for (TextLayout.PlacedGlyph g : layout.getGlyphs()) {
-            double[] moved = ctm.transform(g.getX() - bx, g.getY() - by);
-            glyphs.add(new TextLayout.PlacedGlyph(g.getText(), g.getCodePoints(), g.getExplicitGlyphId(),
-                    bx + moved[0], by + moved[1], g.getAdvanceMm(), g.isShared()));
-        }
-        return new TextLayout(glyphs, layout.getWarnings());
+        return TextLayoutSupport.elementPositions(text, layout);
     }
 
     /**
@@ -333,14 +321,7 @@ public final class TextRendererImpl implements TextRenderer {
      * @return 缩放倍数（无量纲）；无 CTM 时为 1
      */
     private static double elementScale(OfdText text) {
-        if (text.getCtm() == null) {
-            return 1d;
-        }
-        AffineMatrix ctm = CoordSystem.fromCtm(text.getCtm());
-        double sx = Math.hypot(ctm.getA(), ctm.getB());
-        double sy = Math.hypot(ctm.getC(), ctm.getD());
-        double scale = (sx + sy) / 2d;
-        return scale <= 0 ? 1d : scale;
+        return TextLayoutSupport.elementScale(text);
     }
 
     /**
