@@ -5,6 +5,11 @@ import org.ofdrw.converter.canvas.CanvasImageMaker;
 import org.ofdrw.converter.font.FontWrapper;
 import org.ofdrw.converter.font.GlyphData;
 import org.ofdrw.converter.font.TrueTypeFont;
+import org.ofdrw.converter.pdf.render.text.OfdText;
+import org.ofdrw.converter.pdf.render.text.OfdTextAdapter;
+import org.ofdrw.converter.pdf.render.text.TextLayout;
+import org.ofdrw.converter.pdf.render.text.TextLayoutEngine;
+import org.ofdrw.converter.pdf.render.text.TextLayoutSupport;
 import org.ofdrw.converter.point.Tuple2;
 import org.ofdrw.converter.renderer.BlendMode;
 import org.ofdrw.converter.renderer.CanvasPaint;
@@ -999,7 +1004,10 @@ public abstract class AWTMaker {
 
         ST_Box boundary = textObject.getBoundary();
         Matrix baseMatrix = renderBoundaryAndSetClip(renderer, boundary, parentMatrix);
-        applyUnitClip(renderer, boundary, parentMatrix);
+        final int readDirection = readDirectionAngle(textObject);
+        if (readDirection == 0) {
+            applyUnitClip(renderer, boundary, parentMatrix);
+        }
 
 
         // 读取字体
@@ -1027,6 +1035,17 @@ public abstract class AWTMaker {
             } catch (Exception e) {
                 logger.warn("解析加载异常", e);
             }
+        }
+
+        /*
+         * ReadDirection 非 0 时使用与 PDF 管线相同的文字布局：
+         * 布局引擎负责 X/Y、Delta、CGTransform 与阅读方向，AWTMaker 只负责把字形轮廓画到目标上下文。
+         * ReadDirection=0 的文档继续走原有路径，避免影响存量输出。
+         */
+        if (readDirection != 0) {
+            drawDirectionalText(renderer, textObject, typeFont, fontMatrix, fontSize,
+                    baseMatrix, strokeColor, fillColor, (float) style.getAlpha());
+            return;
         }
 
         // 创建字形变换映射
@@ -1317,6 +1336,94 @@ public abstract class AWTMaker {
         }
         // 字体没有字宽信息（如裸 CFF 无 hmtx），按 1 个 em 估算，保证字符位置单调递增且间距合理
         return fontSize;
+    }
+
+    /**
+     * 使用共享文字布局绘制 ReadDirection 非 0 的文字对象。
+     * <p>
+     * 布局结果中的字形原点已经是页面毫米坐标（图元 CTM 已作用在偏移上），
+     * 这里不再叠加 TextObject CTM，只按字形朝向、字号和页面/容器变换绘制。
+     *
+     * @param renderer   目标渲染器
+     * @param textObject 文字对象
+     * @param typeFont   字体
+     * @param fontMatrix 字体矩阵
+     * @param fontSize   文档声明字号，单位：毫米
+     * @param baseMatrix 父级变换 × ppm
+     * @param stroke     描边颜色
+     * @param fill       填充颜色
+     * @param alpha      不透明度
+     */
+    private void drawDirectionalText(Renderer renderer, TextObject textObject, TrueTypeFont typeFont,
+                                     List<Number> fontMatrix, double fontSize, Matrix baseMatrix,
+                                     Color stroke, Color fill, float alpha) {
+        OfdText ofdText = OfdTextAdapter.adapt(textObject);
+        double scale = TextLayoutSupport.elementScale(ofdText);
+        double effectiveFontSize = fontSize * scale;
+        double nominalAdvance = estimateAdvanceWidth(typeFont, 0, effectiveFontSize, fontMatrix);
+        TextLayout layout = new TextLayoutEngine().layout(ofdText, nominalAdvance);
+        TextLayout placed = TextLayoutSupport.elementPositions(ofdText, layout);
+        double angle = TextLayoutSupport.textAngleRadians(ofdText);
+
+        for (TextLayout.PlacedGlyph glyph : placed.getGlyphs()) {
+            GeneralPath shape = resolveDirectionalGlyph(typeFont, glyph);
+            if (shape == null) {
+                continue;
+            }
+            Matrix m = MatrixUtils.base();
+            m = MatrixUtils.imageMatrix(m, 0, 1, 0);
+            if (textObject.getHScale() != null) {
+                m = MatrixUtils.scale(m, textObject.getHScale(), 1);
+            }
+            m = m.mtimes(MatrixUtils.create(fontMatrix.get(0).doubleValue(), fontMatrix.get(1).doubleValue(),
+                    fontMatrix.get(2).doubleValue(), fontMatrix.get(3).doubleValue(),
+                    fontMatrix.get(4).doubleValue(), fontMatrix.get(5).doubleValue()));
+            m = MatrixUtils.scale(m, effectiveFontSize, effectiveFontSize);
+            if (angle != 0) {
+                m = m.mtimes(MatrixUtils.create(Math.cos(angle), Math.sin(angle),
+                        -Math.sin(angle), Math.cos(angle), 0D, 0D));
+            }
+            m = MatrixUtils.move(m, glyph.getX(), glyph.getY());
+            m = m.mtimes(baseMatrix);
+            renderChar(renderer, shape, m, stroke, fill, alpha);
+        }
+    }
+
+    /**
+     * 解析方向布局中单个字形的轮廓。
+     *
+     * @param typeFont 字体
+     * @param glyph    布局字形
+     * @return 字形轮廓，无法解析时为 null
+     */
+    private GeneralPath resolveDirectionalGlyph(TrueTypeFont typeFont, TextLayout.PlacedGlyph glyph) {
+        try {
+            if (glyph.getExplicitGlyphId() >= 0) {
+                return typeFont.getPath(glyph.getExplicitGlyphId());
+            }
+            int[] codePoints = glyph.getCodePoints();
+            if (codePoints == null || codePoints.length == 0) {
+                return null;
+            }
+            GlyphData glyphData = typeFont.getUnicodeGlyph((char) codePoints[0]);
+            return glyphData == null ? null : glyphData.getPath();
+        } catch (Exception e) {
+            logger.debug("方向布局字形解析失败：{}", glyph.getText(), e);
+            return null;
+        }
+    }
+
+    /**
+     * 读取文字对象的阅读方向角度。
+     *
+     * @param textObject 文字对象
+     * @return 角度，单位：度；未声明时为 0
+     */
+    private static int readDirectionAngle(TextObject textObject) {
+        if (textObject.getReadDirection() == null) {
+            return 0;
+        }
+        return Integer.parseInt(textObject.getReadDirection().toString());
     }
 
     private Matrix chatMatrix(TextObject ctText, Double deltaX, Double deltaY, Double fontSize, List<Number> fontMatrix, Matrix baseMatrix) {
