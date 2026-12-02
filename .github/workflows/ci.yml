@@ -27,12 +27,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 图片导出测试需要渲染中文字形，安装 CJK 字体后渲染结果不再依赖运行器默认字体
-      - name: Install CJK fonts
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends fonts-noto-cjk
-
       # 根 pom 已关闭 skipTests，测试默认执行；gpg 签名绑定在 verify 阶段，
       # 此处跳过签名，仅做编译、单元测试与打包验证（不发布）
       - name: Compile
