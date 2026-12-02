@@ -128,7 +128,6 @@ public class HTMLExporter implements OFDExporter {
         svgMaker = new SVGMaker(ofdReader, 0);
         output = Files.newOutputStream(htmlFilePath);
         svgMaker.config.setDrawBoundary(false);
-        svgMaker.config.setClip(false);
         output.write(header);
     }
 
@@ -150,7 +149,6 @@ public class HTMLExporter implements OFDExporter {
         htmlMaker = new HtmlMaker(ofdReader, 1000);
         svgMaker = new SVGMaker(ofdReader, 0);
         svgMaker.config.setDrawBoundary(false);
-        svgMaker.config.setClip(false);
         output = htmlOutput;
         output.write(header);
     }

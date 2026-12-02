@@ -12,6 +12,7 @@ import org.w3c.dom.Document;
 
 import java.awt.*;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
@@ -25,6 +26,10 @@ import java.nio.charset.StandardCharsets;
  */
 public class SVGMaker extends AWTMaker {
 
+    /**
+     * 页面背景色；null 表示透明背景
+     */
+    private Color backgroundColor = Color.WHITE;
 
     /**
      * 创建SVG转换对象实例
@@ -64,8 +69,8 @@ public class SVGMaker extends AWTMaker {
         PageInfo pageInfo = pages.get(pageIndex);
         ST_Box pageBox = pageInfo.getSize();
 
-        int pageWidthPixel = (int) Math.round(ppm * pageBox.getWidth());
-        int pageHeightPixel = (int) Math.round(ppm * pageBox.getHeight());
+        int pageWidthPixel = pixelSize(pageBox.getWidth());
+        int pageHeightPixel = pixelSize(pageBox.getHeight());
 
         DOMImplementation domImpl = GenericDOMImplementation.getDOMImplementation();
 
@@ -75,6 +80,13 @@ public class SVGMaker extends AWTMaker {
         // Create an instance of the SVG Generator.
         SVGGraphics2D svgGenerator = new SVGGraphics2D(document);
         svgGenerator.setSVGCanvasSize(new Dimension(pageWidthPixel, pageHeightPixel));
+        // 先铺页面底色，再绘制内容；null 表示保持透明，便于印章等场景单独使用
+        if (backgroundColor != null) {
+            Color oldColor = svgGenerator.getColor();
+            svgGenerator.setColor(backgroundColor);
+            svgGenerator.fillRect(0, 0, pageWidthPixel, pageHeightPixel);
+            svgGenerator.setColor(oldColor);
+        }
 
         writePage(svgGenerator, pageInfo, null);
 
@@ -83,16 +95,47 @@ public class SVGMaker extends AWTMaker {
         boolean useCSS = false; // we want to use CSS style attributes
 
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-        Writer out = null;
-        try {
-            out = new OutputStreamWriter(outputStream, StandardCharsets.UTF_8);
+        try (Writer out = new OutputStreamWriter(outputStream, StandardCharsets.UTF_8)) {
             svgGenerator.stream(out, useCSS);
-            return outputStream.toString();
         } catch (SVGGraphics2DIOException e) {
-            e.printStackTrace();
+            throw new GeneralConvertException("SVG序列化失败", e);
+        } catch (IOException e) {
+            throw new GeneralConvertException("SVG输出失败", e);
         }
+        return new String(outputStream.toByteArray(), StandardCharsets.UTF_8);
+    }
 
-        return null;
+    /**
+     * 设置页面背景色。
+     * <p>
+     * 默认白色，与 {@code CanvasImageExporter} / PDF 输出一致；传 null 表示透明背景。
+     *
+     * @param backgroundColor 背景色，可为 null
+     */
+    public void setBackground(Color backgroundColor) {
+        this.backgroundColor = backgroundColor;
+    }
+
+    /**
+     * 获取页面背景色。
+     *
+     * @return 背景色，null 表示透明
+     */
+    public Color getBackground() {
+        return backgroundColor;
+    }
+
+    /**
+     * 按页毫米尺寸计算 SVG 画布像素尺寸。
+     * <p>
+     * 与图片导出保持一致采用向上取整；{@code 1e-6} 像素只用于抵消浮点乘法误差，
+     * 避免 {@code 228.6mm × 96/25.4} 这类本应为整数的值被多算 1px。
+     *
+     * @param millimeters 页面宽度或高度，单位：毫米
+     * @return 画布像素尺寸，单位：像素，至少为 1
+     */
+    private int pixelSize(double millimeters) {
+        return Math.max(1, (int) Math.ceil(ppm * millimeters - 1e-6));
     }
 
 //    /**

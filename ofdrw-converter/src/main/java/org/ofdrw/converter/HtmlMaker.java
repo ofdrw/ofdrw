@@ -208,7 +208,6 @@ public class HtmlMaker {
 
         SVGMaker svgMaker = new SVGMaker(ofdReader, ppm);
         svgMaker.config.setDrawBoundary(false);
-        svgMaker.config.setClip(false);
 
         List<String> svgs = new ArrayList<>();
         for (int i = 0; i < svgMaker.pageSize(); i++) {

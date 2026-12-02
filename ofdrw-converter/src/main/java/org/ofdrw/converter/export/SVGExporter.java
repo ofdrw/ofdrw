@@ -4,8 +4,10 @@ import org.ofdrw.converter.GeneralConvertException;
 import org.ofdrw.converter.SVGMaker;
 import org.ofdrw.reader.OFDReader;
 
+import java.awt.Color;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -89,7 +91,6 @@ public class SVGExporter implements OFDExporter {
         }
         svgMaker = new SVGMaker(ofdReader, ppm);
         svgMaker.config.setDrawBoundary(false);
-        svgMaker.config.setClip(false);
         svgFileArr = new ArrayList<>();
         outDirPath = imgDirPath;
     }
@@ -116,7 +117,6 @@ public class SVGExporter implements OFDExporter {
         }
         svgMaker = new SVGMaker(ofdReader, ppm);
         svgMaker.config.setDrawBoundary(false);
-        svgMaker.config.setClip(false);
         svgFileArr = new ArrayList<>();
         outDirPath = imgDirPath;
     }
@@ -129,6 +129,8 @@ public class SVGExporter implements OFDExporter {
      */
     @Override
     public void export(int... indexes) throws GeneralConvertException {
+        // 重复调用时从 0 重新编号，避免文件序号累积成 2.svg、3.svg
+        svgFileArr.clear();
         List<Integer> targetPages = new LinkedList<>();
         if (indexes == null || indexes.length == 0) {
             for (int i = 0; i < ofdReader.getNumberOfPages(); i++) {
@@ -147,8 +149,11 @@ public class SVGExporter implements OFDExporter {
         try {
             for (Integer index : targetPages) {
                 String svg = svgMaker.makePage(index);
+                if (svg == null) {
+                    throw new GeneralConvertException("SVG转换结果为空，页码：" + index);
+                }
                 Path dst = this.outDirPath.resolve(svgFileArr.size() + ".svg");
-                Files.write(dst, svg.getBytes());
+                Files.write(dst, svg.getBytes(StandardCharsets.UTF_8));
                 this.svgFileArr.add(dst);
             }
         } catch (IOException e) {
@@ -174,6 +179,19 @@ public class SVGExporter implements OFDExporter {
      */
     public List<Path> getSvgFilePaths() {
         return svgFileArr;
+    }
+
+    /**
+     * 设置页面背景色。
+     * <p>
+     * 默认白色；传 null 表示透明背景。请在 {@link #export(int...)} 之前调用。
+     *
+     * @param background 背景色，可为 null
+     */
+    public void setBackground(Color background) {
+        if (svgMaker != null) {
+            svgMaker.setBackground(background);
+        }
     }
 
     /**
