@@ -17,9 +17,15 @@ import org.ofdrw.core.basicType.ST_Loc;
 import org.ofdrw.core.pageDescription.drawParam.CT_DrawParam;
 import org.ofdrw.gv.GlobalVar;
 import org.ofdrw.pkg.container.*;
+import org.bouncycastle.crypto.digests.SM3Digest;
 
+import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageOutputStream;
 import java.awt.*;
+import java.awt.color.ColorSpace;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.file.Files;
@@ -27,6 +33,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -96,6 +104,18 @@ public class OFDGraphicsDocument implements Closeable {
      * 资源管理器
      */
     public final ResManager resMgr;
+
+    /**
+     * 图片资源内容摘要（格式:SM3）到资源ID的缓存
+     * <p>
+     * 同一文档内跨页共享，相同内容的图片只写入一份资源。
+     */
+    private final Map<String, ST_ID> imageResByHash = new HashMap<>();
+
+    /**
+     * JPEG 重编码质量
+     */
+    private static final float JPEG_QUALITY = 0.90f;
 
     /**
      * 在指定路径位置上创建一个OFD文件
@@ -217,43 +237,145 @@ public class OFDGraphicsDocument implements Closeable {
     }
 
     /**
-     * 添加图片资源
+     * 添加图片资源（PNG 编码）
+     * <p>
+     * 同一张图片在文档内只写入一份资源，重复绘制复用同一资源ID。
      *
      * @param img 图片渲染对象
      * @return 资源ID
      * @throws RuntimeException 图片转写IO异常
      */
     public ST_ID addResImg(Image img) {
+        return addResImg(img, null);
+    }
+
+    /**
+     * 按编码计划添加图片资源
+     * <p>
+     * 编码计划为空时按 PNG 编码（保留透明通道）；JPEG 直通计划在尺寸一致时直接写入
+     * 原始字节，否则回退 PNG；JPEG 重编码计划按 0.90 质量编码。
+     * 相同内容的资源在文档内只写入一份。
+     *
+     * @param img  图片渲染对象
+     * @param plan 编码计划，可为 null（表示 PNG）
+     * @return 资源ID
+     * @throws RuntimeException 图片转写IO异常
+     */
+    public ST_ID addResImg(Image img, ImageEncodePlan plan) {
         if (img == null) {
             return null;
         }
-        final ResDir resDir = docDir.obtainRes();
-        final Path resDirPath = resDir.getContainerPath();
-        final File imgFile;
         try {
-            imgFile = File.createTempFile("res", ".png", resDirPath.toFile());
+            if (plan != null && plan.isRawJpeg()) {
+                byte[] raw = plan.getRawBytes();
+                if (raw != null && raw.length > 0
+                        && plan.getWidth() == img.getWidth(null)
+                        && plan.getHeight() == img.getHeight(null)) {
+                    return addRawImage(raw, "JPEG");
+                }
+            }
+
+            // 统一转为位图，供后续编码使用
             BufferedImage bi;
             if (img instanceof BufferedImage) {
                 bi = (BufferedImage) img;
             } else {
                 bi = new BufferedImage(img.getWidth(null), img.getHeight(null), BufferedImage.TYPE_INT_ARGB);
-                Graphics g2 = bi.getGraphics();
-                g2.drawImage(img, 0, 0, null);
-                g2.dispose();
+                Graphics g = bi.getGraphics();
+                try {
+                    g.drawImage(img, 0, 0, null);
+                } finally {
+                    g.dispose();
+                }
             }
-            ImageIO.write(bi, "png", imgFile);
+
+            if (plan != null && plan.isJpegReencode()) {
+                try {
+                    // 灰度位图输出灰度 JPEG，其余转换为 RGB 并以白色压平透明像素
+                    boolean gray = bi.getColorModel().getColorSpace().getType() == ColorSpace.TYPE_GRAY;
+                    BufferedImage target = new BufferedImage(bi.getWidth(), bi.getHeight(),
+                            gray ? BufferedImage.TYPE_BYTE_GRAY : BufferedImage.TYPE_INT_RGB);
+                    Graphics2D g = target.createGraphics();
+                    try {
+                        if (!gray) {
+                            g.setColor(Color.WHITE);
+                            g.fillRect(0, 0, bi.getWidth(), bi.getHeight());
+                        }
+                        g.drawImage(bi, 0, 0, null);
+                    } finally {
+                        g.dispose();
+                    }
+
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    ImageWriter writer = ImageIO.getImageWritersByFormatName("jpeg").next();
+                    ImageWriteParam param = writer.getDefaultWriteParam();
+                    param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                    param.setCompressionQuality(JPEG_QUALITY);
+                    try (ImageOutputStream ios = ImageIO.createImageOutputStream(bos)) {
+                        writer.setOutput(ios);
+                        writer.write(null, new IIOImage(target, null, null), param);
+                    } finally {
+                        writer.dispose();
+                    }
+                    return addRawImage(bos.toByteArray(), "JPEG");
+                } catch (IOException e) {
+                    // JPEG 编码失败时回退 PNG，保证图片仍可写入
+                }
+            }
+
+            // PNG 编码保留透明通道
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            ImageIO.write(bi, "png", bos);
+            return addRawImage(bos.toByteArray(), "PNG");
+        } catch (IOException e) {
+            throw new RuntimeException("graphics2d 图片写入IO异常", e);
+        }
+    }
+
+    /**
+     * 写入图片资源并登记到文档资源清单
+     * <p>
+     * 资源文件按 SM3 摘要命名，相同格式与内容只写入一份资源。
+     *
+     * @param data   图片字节（已编码）
+     * @param format 图片格式，JPEG 或 PNG
+     * @return 资源ID
+     */
+    private ST_ID addRawImage(byte[] data, String format) {
+        if (data == null || data.length == 0) {
+            throw new IllegalArgumentException("图片数据为空");
+        }
+        // 计算 SM3 摘要，用于资源命名与内容去重
+        SM3Digest digest = new SM3Digest();
+        digest.update(data, 0, data.length);
+        byte[] out = new byte[digest.getDigestSize()];
+        digest.doFinal(out, 0);
+        StringBuilder hex = new StringBuilder(out.length * 2);
+        for (byte b : out) {
+            hex.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+        }
+        final String hash = hex.toString();
+        final String key = format + ":" + hash;
+        ST_ID cached = imageResByHash.get(key);
+        if (cached != null) {
+            return cached;
+        }
+
+        final ResDir resDir = docDir.obtainRes();
+        final String fileName = "img_" + hash.substring(0, 16) + ("JPEG".equals(format) ? ".jpg" : ".png");
+        try {
+            Files.write(resDir.getContainerPath().resolve(fileName), data);
         } catch (IOException e) {
             throw new RuntimeException("graphics2d 图片写入IO异常", e);
         }
 
-        // 将文件加入资源容器中
-        // 创建图片对象，为了保持透明图片的兼容性采用PNG格式
         CT_MultiMedia multiMedia = new CT_MultiMedia()
                 .setType(MediaType.Image)
-                .setFormat("PNG")
-                .setMediaFile(resDir.getAbsLoc().cat(imgFile.getName()));
-
-        return resMgr.addRawWithCache(multiMedia);
+                .setFormat(format)
+                .setMediaFile(resDir.getAbsLoc().cat(fileName));
+        ST_ID id = resMgr.addRawWithCache(multiMedia);
+        imageResByHash.put(key, id);
+        return id;
     }
 
     /**

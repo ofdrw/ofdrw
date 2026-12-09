@@ -74,6 +74,13 @@ public class OFDPageGraphics2D extends Graphics2D {
     private final ST_Box size;
 
     /**
+     * 下一次绘制图片时使用的编码计划
+     * <p>
+     * 由调用方在绘制前设置，绘制时消费一次后清空；null 表示按 PNG 编码。
+     */
+    private ImageEncodePlan pendingImagePlan;
+
+    /**
      * 页面在页树中的对象ID
      */
     public final ST_ID pageID;
@@ -305,6 +312,15 @@ public class OFDPageGraphics2D extends Graphics2D {
     }
 
     /**
+     * 设置下一次绘制图片时使用的编码计划
+     *
+     * @param plan 编码计划，null 表示 PNG
+     */
+    public void setPendingImagePlan(ImageEncodePlan plan) {
+        this.pendingImagePlan = plan;
+    }
+
+    /**
      * 将图片绘制于指定矩形区域内
      *
      * @param img      待绘制的图片
@@ -329,8 +345,11 @@ public class OFDPageGraphics2D extends Graphics2D {
 
         /*
          * 构造图片图元
+         * 编码计划由 PDF 转换器预置，消费一次后清空，避免影响后续图片
          */
-        ST_ID objId = this.doc.addResImg(img);
+        ImageEncodePlan plan = this.pendingImagePlan;
+        this.pendingImagePlan = null;
+        ST_ID objId = this.doc.addResImg(img, plan);
         ImageObject imgObj = new ImageObject(doc.newID());
         imgObj.setCTM(trans(imgCTM));
         imgObj.setResourceID(objId.ref());

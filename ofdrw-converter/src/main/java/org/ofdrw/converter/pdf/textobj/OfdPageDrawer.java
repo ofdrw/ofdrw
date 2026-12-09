@@ -1,11 +1,13 @@
 package org.ofdrw.converter.pdf.textobj;
 
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.pdmodel.graphics.PDXObject;
 import org.apache.pdfbox.pdmodel.font.PDFont;
 import org.apache.pdfbox.pdmodel.font.PDType0Font;
 import org.apache.pdfbox.pdmodel.font.PDType3Font;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.pdmodel.PDResources;
 import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
 import org.apache.pdfbox.pdmodel.graphics.pattern.PDAbstractPattern;
@@ -13,6 +15,10 @@ import org.apache.pdfbox.pdmodel.graphics.pattern.PDTilingPattern;
 import org.apache.pdfbox.pdmodel.graphics.blend.BlendMode;
 import org.apache.pdfbox.pdmodel.graphics.PDLineDashPattern;
 import org.apache.pdfbox.pdmodel.graphics.color.PDColor;
+import org.apache.pdfbox.pdmodel.graphics.color.PDColorSpace;
+import org.apache.pdfbox.pdmodel.graphics.color.PDDeviceGray;
+import org.apache.pdfbox.pdmodel.graphics.color.PDDeviceRGB;
+import org.apache.pdfbox.pdmodel.graphics.color.PDIndexed;
 import org.apache.pdfbox.contentstream.PDContentStream;
 import org.apache.pdfbox.contentstream.PDFStreamEngine;
 import org.apache.pdfbox.pdmodel.graphics.state.PDGraphicsState;
@@ -43,6 +49,7 @@ import org.ofdrw.core.graph.pathObj.AbbreviatedData;
 import org.ofdrw.core.graph.pathObj.CT_Path;
 import org.ofdrw.core.pageDescription.clips.CT_Clip;
 import org.ofdrw.core.pageDescription.clips.Clips;
+import org.ofdrw.graphics2d.ImageEncodePlan;
 import org.ofdrw.graphics2d.OFDPageGraphics2D;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,7 +64,9 @@ import java.awt.geom.Path2D;
 import java.awt.geom.PathIterator;
 import java.awt.geom.Point2D;
 import java.awt.geom.Rectangle2D;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -2099,7 +2108,68 @@ public final class OfdPageDrawer extends PageDrawer {
     @Override
     public void drawImage(PDImage pdImage) throws IOException {
         flushRun();
-        super.drawImage(pdImage);
+        pageGraphics.setPendingImagePlan(classifyImagePlan(pdImage));
+        try {
+            super.drawImage(pdImage);
+        } finally {
+            pageGraphics.setPendingImagePlan(null);
+        }
+    }
+
+    /**
+     * 判定图片在 OFD 中采用的资源编码方式
+     * <p>
+     * 有透明语义、二值或索引色图片返回 null（PNG）；单级 DCTDecode 且无颜色变换的
+     * 图片返回 JPEG 直通计划；其余不透明图片返回 JPEG 重编码计划。
+     *
+     * @param pdImage PDF 图片对象
+     * @return 编码计划；null 表示 PNG
+     */
+    private ImageEncodePlan classifyImagePlan(PDImage pdImage) {
+        try {
+            if (!(pdImage instanceof PDImageXObject)) {
+                return null;
+            }
+            PDImageXObject image = (PDImageXObject) pdImage;
+            // 透明语义：软蒙版、硬蒙版、色键蒙版或图像蒙版都保留为 PNG
+            if (image.getSoftMask() != null || image.getMask() != null || image.getColorKeyMask() != null) {
+                return null;
+            }
+            if (image.isStencil()) {
+                return null;
+            }
+            // 二值图片转 JPEG 会显著增大体积，保留为 PNG
+            if (image.getBitsPerComponent() <= 1) {
+                return null;
+            }
+            // 索引色图片转 JPEG 会改变颜色，保留为 PNG
+            PDColorSpace colorSpace = image.getColorSpace();
+            if (colorSpace instanceof PDIndexed) {
+                return null;
+            }
+            // 单级 DCTDecode 且无颜色变换的 RGB/灰度图片可原样直通
+            List<COSName> filters = image.getStream().getFilters();
+            if (filters != null && filters.size() == 1 && COSName.DCT_DECODE.equals(filters.get(0))
+                    && image.getDecode() == null
+                    && (colorSpace instanceof PDDeviceRGB || colorSpace instanceof PDDeviceGray)) {
+                COSStream stream = (COSStream) image.getCOSObject();
+                try (InputStream in = stream.createRawInputStream()) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    byte[] raw = out.toByteArray();
+                    if (raw.length > 0) {
+                        return ImageEncodePlan.rawJpeg(raw, image.getWidth(), image.getHeight());
+                    }
+                }
+            }
+            return ImageEncodePlan.jpegReencode();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
     }
 
     @Override
