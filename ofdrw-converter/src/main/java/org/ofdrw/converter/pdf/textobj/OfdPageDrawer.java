@@ -49,7 +49,6 @@ import org.ofdrw.core.graph.pathObj.AbbreviatedData;
 import org.ofdrw.core.graph.pathObj.CT_Path;
 import org.ofdrw.core.pageDescription.clips.CT_Clip;
 import org.ofdrw.core.pageDescription.clips.Clips;
-import org.ofdrw.graphics2d.ImageEncodePlan;
 import org.ofdrw.graphics2d.OFDPageGraphics2D;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -2108,44 +2107,45 @@ public final class OfdPageDrawer extends PageDrawer {
     @Override
     public void drawImage(PDImage pdImage) throws IOException {
         flushRun();
-        pageGraphics.setPendingImagePlan(classifyImagePlan(pdImage));
+        applyImageEncode(pdImage);
         try {
             super.drawImage(pdImage);
         } finally {
-            pageGraphics.setPendingImagePlan(null);
+            pageGraphics.setPendingImage(null, 0, 0, false);
         }
     }
 
     /**
-     * 判定图片在 OFD 中采用的资源编码方式
+     * 判定图片在 OFD 中采用的资源编码方式并设置到页面画布
      * <p>
-     * 有透明语义、二值或索引色图片返回 null（PNG）；单级 DCTDecode 且无颜色变换的
-     * 图片返回 JPEG 直通计划；其余不透明图片返回 JPEG 重编码计划。
+     * 有透明语义、二值或索引色图片保持 PNG；单级 DCTDecode 且无颜色变换的图片
+     * 直接写入原始字节；其余不透明图片按 JPEG 重编码。
      *
      * @param pdImage PDF 图片对象
-     * @return 编码计划；null 表示 PNG
      */
-    private ImageEncodePlan classifyImagePlan(PDImage pdImage) {
+    private void applyImageEncode(PDImage pdImage) {
+        // 默认按 PNG 编码，分支命中时覆盖
+        pageGraphics.setPendingImage(null, 0, 0, false);
         try {
             if (!(pdImage instanceof PDImageXObject)) {
-                return null;
+                return;
             }
             PDImageXObject image = (PDImageXObject) pdImage;
             // 透明语义：软蒙版、硬蒙版、色键蒙版或图像蒙版都保留为 PNG
             if (image.getSoftMask() != null || image.getMask() != null || image.getColorKeyMask() != null) {
-                return null;
+                return;
             }
             if (image.isStencil()) {
-                return null;
+                return;
             }
             // 二值图片转 JPEG 会显著增大体积，保留为 PNG
             if (image.getBitsPerComponent() <= 1) {
-                return null;
+                return;
             }
             // 索引色图片转 JPEG 会改变颜色，保留为 PNG
             PDColorSpace colorSpace = image.getColorSpace();
             if (colorSpace instanceof PDIndexed) {
-                return null;
+                return;
             }
             // 单级 DCTDecode 且无颜色变换的 RGB/灰度图片可原样直通
             List<COSName> filters = image.getStream().getFilters();
@@ -2162,13 +2162,14 @@ public final class OfdPageDrawer extends PageDrawer {
                     }
                     byte[] raw = out.toByteArray();
                     if (raw.length > 0) {
-                        return ImageEncodePlan.rawJpeg(raw, image.getWidth(), image.getHeight());
+                        pageGraphics.setPendingImage(raw, image.getWidth(), image.getHeight(), false);
+                        return;
                     }
                 }
             }
-            return ImageEncodePlan.jpegReencode();
+            pageGraphics.setPendingImage(null, 0, 0, true);
         } catch (IOException | RuntimeException e) {
-            return null;
+            // 判定失败时保持默认 PNG
         }
     }
 

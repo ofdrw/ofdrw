@@ -74,11 +74,26 @@ public class OFDPageGraphics2D extends Graphics2D {
     private final ST_Box size;
 
     /**
-     * 下一次绘制图片时使用的编码计划
+     * 下一次绘制图片时使用的原始 JPEG 字节
      * <p>
-     * 由调用方在绘制前设置，绘制时消费一次后清空；null 表示按 PNG 编码。
+     * 非空且尺寸与图片一致时直接写入该字节；由调用方在绘制前设置，消费一次后清空。
      */
-    private ImageEncodePlan pendingImagePlan;
+    private byte[] pendingRawJpeg;
+
+    /**
+     * 待用原始 JPEG 的像素宽度，单位：像素
+     */
+    private int pendingRawJpegWidth;
+
+    /**
+     * 待用原始 JPEG 的像素高度，单位：像素
+     */
+    private int pendingRawJpegHeight;
+
+    /**
+     * 下一次绘制的位图是否按 JPEG 重编码；false 表示 PNG
+     */
+    private boolean pendingJpegReencode;
 
     /**
      * 页面在页树中的对象ID
@@ -312,12 +327,18 @@ public class OFDPageGraphics2D extends Graphics2D {
     }
 
     /**
-     * 设置下一次绘制图片时使用的编码计划
+     * 设置下一次绘制图片时使用的编码信息
      *
-     * @param plan 编码计划，null 表示 PNG
+     * @param rawJpeg      原始 JPEG 字节；非空表示直接写入该字节
+     * @param width        原始 JPEG 像素宽度，单位：像素
+     * @param height       原始 JPEG 像素高度，单位：像素
+     * @param jpegReencode 位图是否按 JPEG 重编码；false 表示 PNG
      */
-    public void setPendingImagePlan(ImageEncodePlan plan) {
-        this.pendingImagePlan = plan;
+    public void setPendingImage(byte[] rawJpeg, int width, int height, boolean jpegReencode) {
+        this.pendingRawJpeg = rawJpeg;
+        this.pendingRawJpegWidth = width;
+        this.pendingRawJpegHeight = height;
+        this.pendingJpegReencode = jpegReencode;
     }
 
     /**
@@ -345,11 +366,19 @@ public class OFDPageGraphics2D extends Graphics2D {
 
         /*
          * 构造图片图元
-         * 编码计划由 PDF 转换器预置，消费一次后清空，避免影响后续图片
+         * 编码信息由 PDF 转换器预置，消费一次后清空，避免影响后续图片
          */
-        ImageEncodePlan plan = this.pendingImagePlan;
-        this.pendingImagePlan = null;
-        ST_ID objId = this.doc.addResImg(img, plan);
+        byte[] rawJpeg = this.pendingRawJpeg;
+        int rawWidth = this.pendingRawJpegWidth;
+        int rawHeight = this.pendingRawJpegHeight;
+        boolean jpegReencode = this.pendingJpegReencode;
+        this.pendingRawJpeg = null;
+        this.pendingRawJpegWidth = 0;
+        this.pendingRawJpegHeight = 0;
+        this.pendingJpegReencode = false;
+        ST_ID objId = rawJpeg != null && rawWidth == width && rawHeight == height
+                ? this.doc.addRawImage(rawJpeg, "JPEG")
+                : this.doc.addResImg(img, jpegReencode);
         ImageObject imgObj = new ImageObject(doc.newID());
         imgObj.setCTM(trans(imgCTM));
         imgObj.setResourceID(objId.ref());

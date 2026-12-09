@@ -169,6 +169,21 @@ System.out.println(">> " + dst.toAbsolutePath());
 | `void setSubsetFont(boolean subsetFont)`                        | 是否对完整 CJK 字体做子集化（默认关闭：原样嵌入）。 |
 | `void setFontDir(Path fontDir)`                                 | 非内嵌字体的系统字体精确匹配目录（默认关闭）。 |
 
+#### 图片编码策略
+
+`PDFConverter` 按 PDF 中图片的原始编码与透明特征选择 OFD 资源格式，避免把 JPEG 解码后重编码为 PNG 造成体积暴增：
+
+| PDF 图片特征 | OFD 资源格式 | 说明 |
+|:--|:--|:--|
+| 单级 `DCTDecode`（JPEG）、无蒙版/色键、无 `/Decode` 反相、`DeviceRGB`/`DeviceGray` | 原始 JPEG 字节直通 | 字节级不变，不做任何重编码 |
+| 带 `SMask`、`Mask`、`ColorKeyMask` 或 `ImageMask`（透明语义） | PNG | 保留透明通道 |
+| 二值（`BitsPerComponent <= 1`）或索引色（`PDIndexed`） | PNG | 避免 JPEG 压缩造成的画质劣化与体积增大 |
+| 其余不透明图片 | JPEG（质量 0.90） | 灰度图输出灰度 JPEG |
+
+同一张图片（按资源内容的 SM3 摘要判断）在一个 OFD 文档内只写入一份资源，多页或多次绘制复用同一资源 ID，资源文件名使用完整 SM3 摘要。
+
+> 该策略仅作用于 `PDFConverter`；`PDFGraphicsConverter` 把整页渲染为路径与图片图元，图片按 PNG 编码。
+
 > 详见 [测试用例](../src/test/java/org/ofdrw/converter/ofdconverter/PDFConverterTest.java)，
 > 图形化实现的测试用例见 [PDFGraphicsConverterTest](../src/test/java/org/ofdrw/converter/ofdconverter/PDFGraphicsConverterTest.java)。
 

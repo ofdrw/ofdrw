@@ -18,6 +18,7 @@ import org.ofdrw.core.pageDescription.drawParam.CT_DrawParam;
 import org.ofdrw.gv.GlobalVar;
 import org.ofdrw.pkg.container.*;
 import org.bouncycastle.crypto.digests.SM3Digest;
+import org.bouncycastle.util.encoders.Hex;
 
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
@@ -246,35 +247,25 @@ public class OFDGraphicsDocument implements Closeable {
      * @throws RuntimeException 图片转写IO异常
      */
     public ST_ID addResImg(Image img) {
-        return addResImg(img, null);
+        return addResImg(img, false);
     }
 
     /**
-     * 按编码计划添加图片资源
+     * 按指定编码添加图片资源
      * <p>
-     * 编码计划为空时按 PNG 编码（保留透明通道）；JPEG 直通计划在尺寸一致时直接写入
-     * 原始字节，否则回退 PNG；JPEG 重编码计划按 0.90 质量编码。
-     * 相同内容的资源在文档内只写入一份。
+     * {@code jpeg} 为 true 时按 0.90 质量重编码为 JPEG，编码失败回退 PNG；
+     * 为 false 时按 PNG 编码（保留透明通道）。相同内容的资源在文档内只写入一份。
      *
      * @param img  图片渲染对象
-     * @param plan 编码计划，可为 null（表示 PNG）
+     * @param jpeg 是否按 JPEG 重编码；false 表示 PNG
      * @return 资源ID
      * @throws RuntimeException 图片转写IO异常
      */
-    public ST_ID addResImg(Image img, ImageEncodePlan plan) {
+    public ST_ID addResImg(Image img, boolean jpeg) {
         if (img == null) {
             return null;
         }
         try {
-            if (plan != null && plan.isRawJpeg()) {
-                byte[] raw = plan.getRawBytes();
-                if (raw != null && raw.length > 0
-                        && plan.getWidth() == img.getWidth(null)
-                        && plan.getHeight() == img.getHeight(null)) {
-                    return addRawImage(raw, "JPEG");
-                }
-            }
-
             // 统一转为位图，供后续编码使用
             BufferedImage bi;
             if (img instanceof BufferedImage) {
@@ -289,7 +280,7 @@ public class OFDGraphicsDocument implements Closeable {
                 }
             }
 
-            if (plan != null && plan.isJpegReencode()) {
+            if (jpeg) {
                 try {
                     // 灰度位图输出灰度 JPEG，其余转换为 RGB 并以白色压平透明像素
                     boolean gray = bi.getColorModel().getColorSpace().getType() == ColorSpace.TYPE_GRAY;
@@ -341,7 +332,7 @@ public class OFDGraphicsDocument implements Closeable {
      * @param format 图片格式，JPEG 或 PNG
      * @return 资源ID
      */
-    private ST_ID addRawImage(byte[] data, String format) {
+    ST_ID addRawImage(byte[] data, String format) {
         if (data == null || data.length == 0) {
             throw new IllegalArgumentException("图片数据为空");
         }
@@ -350,11 +341,7 @@ public class OFDGraphicsDocument implements Closeable {
         digest.update(data, 0, data.length);
         byte[] out = new byte[digest.getDigestSize()];
         digest.doFinal(out, 0);
-        StringBuilder hex = new StringBuilder(out.length * 2);
-        for (byte b : out) {
-            hex.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
-        }
-        final String hash = hex.toString();
+        final String hash = Hex.toHexString(out);
         final String key = format + ":" + hash;
         ST_ID cached = imageResByHash.get(key);
         if (cached != null) {
@@ -362,7 +349,7 @@ public class OFDGraphicsDocument implements Closeable {
         }
 
         final ResDir resDir = docDir.obtainRes();
-        final String fileName = "img_" + hash.substring(0, 16) + ("JPEG".equals(format) ? ".jpg" : ".png");
+        final String fileName = "img_" + hash + ("JPEG".equals(format) ? ".jpg" : ".png");
         try {
             Files.write(resDir.getContainerPath().resolve(fileName), data);
         } catch (IOException e) {
