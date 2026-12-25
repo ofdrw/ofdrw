@@ -7,6 +7,9 @@ import org.ofdrw.core.basicStructure.pageObj.layer.block.TextObject;
 import org.ofdrw.core.basicType.ST_Array;
 import org.ofdrw.core.basicType.ST_Box;
 import org.ofdrw.core.basicType.ST_ID;
+import org.ofdrw.core.graph.pathObj.AbbreviatedData;
+import org.ofdrw.core.graph.pathObj.CT_Path;
+import org.ofdrw.core.pageDescription.clips.CT_Clip;
 import org.ofdrw.core.pageDescription.clips.Clips;
 import org.ofdrw.core.pageDescription.color.color.CT_Color;
 import org.ofdrw.core.text.CT_CGTransform;
@@ -16,7 +19,9 @@ import org.ofdrw.graphics2d.OFDPageGraphics2D;
 import java.io.IOException;
 
 import java.awt.geom.AffineTransform;
+import java.awt.geom.Area;
 import java.awt.geom.NoninvertibleTransformException;
+import java.awt.geom.PathIterator;
 import java.awt.geom.Point2D;
 import java.awt.geom.Rectangle2D;
 import java.util.ArrayList;
@@ -95,9 +100,9 @@ public final class TextRunBuilder {
     private final List<Object[]> pendingGidNodes = new ArrayList<>();
 
     /**
-     * 本 run 生效的裁剪区，null 表示不裁剪
+     * 本 run 生效的裁剪区（页面坐标系，单位 mm，y 向下），null 表示不裁剪
      */
-    private Clips clips = null;
+    private Area clipArea = null;
 
     /**
      * 字形集合
@@ -156,12 +161,12 @@ public final class TextRunBuilder {
     }
 
     /**
-     * 设置本 run 生效的裁剪区（由调用方按 PDF 图形状态生成）
+     * 设置本 run 生效的裁剪区
      *
-     * @param clips 裁剪区；null 表示不裁剪
+     * @param clipArea 页面坐标系下的裁剪区（单位 mm，y 向下）；null 表示不裁剪
      */
-    void setClips(Clips clips) {
-        this.clips = clips;
+    void setClipArea(Area clipArea) {
+        this.clipArea = clipArea;
     }
 
     /**
@@ -388,6 +393,10 @@ public final class TextRunBuilder {
             stampX = nz(g0.originX - bx);
             stampY = nz(g0.originY - by);
         }
+        Clips textClips = buildClips(bx, by, boxMinX, boxMinY, boxMaxX, boxMaxY);
+        if (textClips != null) {
+            text.setClips(textClips);
+        }
 
         // 2. TextCode：Unicode 文本 + Delta（相邻字形 origin 之差反变换到对象坐标系）
         StringBuilder content = new StringBuilder();
@@ -415,7 +424,7 @@ public final class TextRunBuilder {
 
         /*
          * 子元素顺序按 GB/T 33190-2016 表 16 排列：
-         * FillColor → StrokeColor → CGTransform → TextCode。
+         * Clips → FillColor → StrokeColor → CGTransform → TextCode。
          * dom4j 的 add() 只是追加，顺序完全由调用顺序决定；TextCode 必须最后加入，
          * 否则查看器按顺序解析时会在遇到 TextCode 前结束对象，导致文字整体不渲染。
          */
@@ -461,11 +470,82 @@ public final class TextRunBuilder {
         // 5. TextCode 必须最后写入（表 16 顺序）
         text.addTextCode(code);
 
-        if (clips != null) {
-            text.setClips(clips);
-        }
-
         return text;
+    }
+
+    /**
+     * 把页面坐标系的裁剪区转换为文字对象对象坐标系下的 OFD 裁剪
+     * <p>
+     * OFD 的 Clips 采用对象空间坐标系，坐标相对文字对象 Boundary 左上角；因此这里把页面裁剪区
+     * 平移 {@code (-boundaryX, -boundaryY)}。裁剪路径的 Boundary 原点取 0，路径命令保持对象坐标，
+     * 这样“按对象空间解释裁剪数据”的查看器与旧实现都能得到同一裁剪范围。
+     * 裁剪区完全覆盖全部字形时不写 Clips，避免 PDF 生成器为每行文字附加的紧贴裁剪框产生冗余。
+     *
+     * @param boundaryX 文字对象 Boundary 左上角 X，单位 mm
+     * @param boundaryY 文字对象 Boundary 左上角 Y，单位 mm
+     * @param glyphMinX 字形内容包围盒最小 X，单位 mm
+     * @param glyphMinY 字形内容包围盒最小 Y，单位 mm
+     * @param glyphMaxX 字形内容包围盒最大 X，单位 mm
+     * @param glyphMaxY 字形内容包围盒最大 Y，单位 mm
+     * @return OFD 裁剪；无需裁剪时返回 null
+     */
+    private Clips buildClips(double boundaryX, double boundaryY,
+                             double glyphMinX, double glyphMinY, double glyphMaxX, double glyphMaxY) {
+        if (clipArea == null || clipArea.isEmpty()) {
+            return null;
+        }
+        Rectangle2D glyphBounds = new Rectangle2D.Double(glyphMinX, glyphMinY,
+                glyphMaxX - glyphMinX, glyphMaxY - glyphMinY);
+        if (clipArea.contains(glyphBounds)) {
+            return null;
+        }
+        Area objectClip = clipArea.createTransformedArea(
+                AffineTransform.getTranslateInstance(-boundaryX, -boundaryY));
+        AbbreviatedData data = new AbbreviatedData();
+        PathIterator it = objectClip.getPathIterator(null);
+        double[] c = new double[6];
+        while (!it.isDone()) {
+            int seg = it.currentSegment(c);
+            switch (seg) {
+                case PathIterator.SEG_MOVETO:
+                    data.M(nz(c[0]), nz(c[1]));
+                    break;
+                case PathIterator.SEG_LINETO:
+                    data.L(nz(c[0]), nz(c[1]));
+                    break;
+                case PathIterator.SEG_QUADTO:
+                    data.Q(nz(c[0]), nz(c[1]), nz(c[2]), nz(c[3]));
+                    break;
+                case PathIterator.SEG_CUBICTO:
+                    data.B(nz(c[0]), nz(c[1]), nz(c[2]), nz(c[3]), nz(c[4]), nz(c[5]));
+                    break;
+                case PathIterator.SEG_CLOSE:
+                    data.C();
+                    break;
+                default:
+                    break;
+            }
+            it.next();
+        }
+        if (data.getRawOptVal().isEmpty()) {
+            return null;
+        }
+        Rectangle2D box = objectClip.getBounds2D();
+        // 路径口径的 Boundary 必须以 (0,0) 为原点，宽度/高度取能包住路径的范围
+        double width = Math.max(Math.abs(box.getMinX()), Math.abs(box.getMaxX()));
+        double height = Math.max(Math.abs(box.getMinY()), Math.abs(box.getMaxY()));
+        if (width <= 0d || height <= 0d) {
+            return null;
+        }
+        CT_Path clipPath = new CT_Path()
+                .setAbbreviatedData(data)
+                .setFill(true)
+                .setStroke(false);
+        clipPath.setBoundary(new ST_Box(0d, 0d, Math.max(0.001d, nz(width)), Math.max(0.001d, nz(height))));
+        clipPath.setObjID(pageGraphics.newObjectId());
+        org.ofdrw.core.pageDescription.clips.Area ofdArea = new org.ofdrw.core.pageDescription.clips.Area()
+                .setClipObj(clipPath);
+        return new Clips(new CT_Clip().addArea(ofdArea));
     }
 
     /**

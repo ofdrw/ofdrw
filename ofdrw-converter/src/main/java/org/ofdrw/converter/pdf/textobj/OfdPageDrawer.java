@@ -46,9 +46,6 @@ import org.ofdrw.core.basicStructure.pageObj.layer.block.TextObject;
 import org.ofdrw.core.basicType.ST_Box;
 import org.ofdrw.core.basicType.ST_ID;
 import org.ofdrw.core.graph.pathObj.AbbreviatedData;
-import org.ofdrw.core.graph.pathObj.CT_Path;
-import org.ofdrw.core.pageDescription.clips.CT_Clip;
-import org.ofdrw.core.pageDescription.clips.Clips;
 import org.ofdrw.graphics2d.OFDPageGraphics2D;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,7 +57,6 @@ import java.awt.image.BufferedImage;
 import java.awt.geom.AffineTransform;
 import java.awt.geom.Area;
 import java.awt.geom.Path2D;
-import java.awt.geom.PathIterator;
 import java.awt.geom.Point2D;
 import java.awt.geom.Rectangle2D;
 import java.io.ByteArrayOutputStream;
@@ -180,9 +176,24 @@ public final class OfdPageDrawer extends PageDrawer {
     private int runClipKey = 0;
 
     /**
-     * 当前裁剪区对应的 OFD 元素（文字对象直接引用同一元素，保证裁剪只输出一次）
+     * 当前裁剪区（页面 mm 坐标系，y 向下），null 表示不裁剪
      */
-    private Clips runClipElement = null;
+    private Area runClipArea = null;
+
+    /**
+     * 上一次裁剪路径（PDF 用户空间）及其解析结果，用于同一裁剪下的连续字形复用
+     */
+    private Area lastClipPath = null;
+
+    /**
+     * 上一次裁剪路径对应的解析结果
+     */
+    private OfdClips lastClipResult = FULL_PAGE_CLIPS;
+
+    /**
+     * 裁剪区归属键分配计数
+     */
+    private int clipKeyCounter = 0;
 
     /**
      * 当前裁剪区覆盖整页（不写 Clips，但仍然需要以此判断 run 边界）
@@ -606,6 +617,9 @@ public final class OfdPageDrawer extends PageDrawer {
         runStyle = null;
         currentResolver = null;
         fontIds.clear();
+        lastClipPath = null;
+        lastClipResult = FULL_PAGE_CLIPS;
+        clipKeyCounter = 0;
         /*
          * 画布初始变换 = 翻页矩阵（PDF 用户空间 → 设备空间，含 y 翻转与平移）× 图像变换（pt → 页面 mm）。
          * pageTransform 只保留图像变换（y 向上口径，供字形轮廓/包围盒使用），
@@ -743,6 +757,23 @@ public final class OfdPageDrawer extends PageDrawer {
             fallback("文字矩阵退化", font, textRenderingMatrix, code, displacement);
             return;
         }
+        OfdClips clips = buildClips(gs);
+        if (clips == null) {
+            clips = FULL_PAGE_CLIPS;
+        }
+        if (!clips.fullPage && (clips.area == null || clips.area.isEmpty())) {
+            // 裁剪区为空：文字完全不可见，交给父类按路径绘制（同样会被裁剪掉）
+            fallback("裁剪区为空", font, textRenderingMatrix, code, displacement);
+            return;
+        }
+        if (!clips.fullPage && !TextRunBuilder.isIdentityLinear(glyph.linear)) {
+            /*
+             * 带裁剪的非等比缩放文字：文字对象的内容会再经 CTM 变换，而 OFD 裁剪区按对象空间给出，
+             * 不同查看器对“CTM 是否作用于 Clips”理解不一致。为保证裁剪边界正确，回退路径绘制。
+             */
+            fallback("带裁剪的非等比缩放文字", font, textRenderingMatrix, code, displacement);
+            return;
+        }
         if (glyphRegistrar != null) {
             try {
                 glyphRegistrar.register(font, code, pdfGid, glyph.unicode.isEmpty() ? -1 : glyph.unicode.codePointAt(0));
@@ -750,12 +781,8 @@ public final class OfdPageDrawer extends PageDrawer {
                 logger.debug("字形使用登记失败：{}", PdfFontHelper.fontName(font), e);
             }
         }
-        OfdClips clips = buildClips(gs);
-        if (clips == null) {
-            clips = FULL_PAGE_CLIPS;
-        }
         int clipKey = clips.key;
-        TextRunBuilder.TextRunStyle style = buildStyle(gs, mode, textRenderingMatrix);
+        TextRunBuilder.TextRunStyle style = buildStyle(gs, mode);
         /*
          * run 分流：字号、基线、CTM 由 TextRunBuilder#accepts 判定；字体、裁剪区与绘制属性
          * （Fill/FillColor/Stroke/StrokeColor/LineWidth/Alpha）属于 run 的构造参数，两者任一变化都另起对象。
@@ -768,11 +795,11 @@ public final class OfdPageDrawer extends PageDrawer {
             runStyle = style;
             runClipKey = clipKey;
             runClipFullPage = clips.fullPage;
-            runClipElement = clips.clips;
+            runClipArea = clips.area;
         }
         if (!runClipFullPage) {
             // 有效裁剪：交给 run，flush 时写入文字对象
-            run.setClips(runClipElement);
+            run.setClipArea(runClipArea);
         }
         run.add(glyph);
         recordFont(font, resolved.fontId);
@@ -891,12 +918,11 @@ public final class OfdPageDrawer extends PageDrawer {
     /**
      * 根据图形状态构造 run 的绘制属性
      *
-     * @param gs                  图形状态
-     * @param mode                文字渲染模式
-     * @param textRenderingMatrix 文字渲染矩阵
+     * @param gs   图形状态
+     * @param mode 文字渲染模式
      * @return 绘制属性快照
      */
-    private TextRunBuilder.TextRunStyle buildStyle(PDGraphicsState gs, RenderingMode mode, Matrix textRenderingMatrix) {
+    private TextRunBuilder.TextRunStyle buildStyle(PDGraphicsState gs, RenderingMode mode) {
         boolean fill = mode == RenderingMode.FILL || mode == RenderingMode.FILL_STROKE;
         boolean stroke = mode == RenderingMode.STROKE || mode == RenderingMode.FILL_STROKE;
         double alpha = 1d;
@@ -912,14 +938,19 @@ public final class OfdPageDrawer extends PageDrawer {
             }
         }
         int alpha255 = (int) Math.round(Math.max(0d, Math.min(1d, alpha)) * 255d);
-        // 描边线宽：PDF 用户空间 → 页面 mm
+        // 描边线宽：PDF 用户空间的线宽按当前 CTM 变换后换算为页面 mm（单位 mm）
         double lineWidth = 0d;
         try {
-            double scale = textRenderingMatrix.getScalingFactorY();
-            if (scale <= 0 || Double.isNaN(scale)) {
-                scale = 1d;
+            float widthPt = gs.getLineWidth();
+            Matrix ctm = gs.getCurrentTransformationMatrix();
+            if (ctm != null) {
+                // 与 PDFBox 的 transformWidth 口径一致：取 CTM 两轴缩放与剪切的均值
+                float x = ctm.getScaleX() + ctm.getShearX();
+                float y = ctm.getScaleY() + ctm.getShearY();
+                widthPt *= (float) Math.sqrt((x * x + y * y) * 0.5);
             }
-            float widthPt = gs.getLineWidth() * (float) scale;
+            // PDFBox 渲染时对描边线宽设置 0.25pt 下限（与 Adobe Reader 一致）
+            widthPt = Math.max(0.25f, widthPt);
             lineWidth = Math.abs(pageTransform.getScaleY()) * widthPt;
         } catch (RuntimeException e) {
             logger.debug("计算文字描边线宽失败", e);
@@ -961,132 +992,59 @@ public final class OfdPageDrawer extends PageDrawer {
     }
 
     /**
-     * 把 PDF 图形状态的裁剪区映射为 OFD {@link org.ofdrw.core.pageDescription.clips.Clips}
+     * 把 PDF 图形状态的裁剪区解析为页面 mm 坐标系下的裁剪区
      * <p>
-     * OFD 图元裁剪路径处于<b>页面坐标系</b>（与 Boundary/CTM 同一坐标系），因此这里把按页面画布变换求得的
-     * 裁剪多边形写入 {@code Clips}；生成后同时更新 run 的归属键，裁剪变化即触发 flush，
-     * 保证每个文字对象只携带“自身生效期间”的裁剪区。
+     * PDFBox 的裁剪区位于 PDF 用户空间（单位 pt，y 向上），经页面变换后得到 OFD 页面 mm 坐标
+     * （y 向下），与文字对象 Boundary 处于同一坐标系。裁剪区变化时分配新的归属键，
+     * 使不同裁剪下的文字拆分为独立文字对象，保证每个对象只携带自身生效期间的裁剪。
      *
      * @param gs PDF 图形状态
-     * @return 裁剪区；裁剪为空或覆盖整页时返回 null（不写 Clips）
+     * @return 裁剪区；覆盖整页时 {@link OfdClips#fullPage} 为 true
      */
     private OfdClips buildClips(PDGraphicsState gs) {
-        java.awt.geom.Area clipping = gs == null ? null : gs.getCurrentClippingPath();
-        if (clipping == null || clipping.isEmpty()) {
-            return new OfdClips(null, 0, true);
+        Area clipping = gs == null ? null : gs.getCurrentClippingPath();
+        if (clipping == null) {
+            lastClipPath = null;
+            lastClipResult = FULL_PAGE_CLIPS;
+            return FULL_PAGE_CLIPS;
         }
-        /*
-         * 文字对象暂不写 Clips。
-         * <p>
-         * OFD 的 Clips 在文字对象中使用对象坐标系，而当前实现按 PDF 裁剪区的页面坐标输出，
-         * 二者不一致时查看器会按错误范围裁剪，导致整段文字消失（实测 y.pdf 第 2 页 131 个文字对象
-         * 墨迹比仅 0.01，移除 Clips 后恢复为 1.00）。在正确坐标系方案落地前，宁可少裁也不错裁：
-         * 不写 Clips 只损失“超出区域被裁剪”的效果，查看器仍会按页面边界裁剪。
-         */
-        /* PDFBox 的裁剪区以 PDF 用户空间（单位 pt，y 向上）给出，页面框即 [0,0,pageWidth,pageHeight]；
-         * 依次施加翻页矩阵与图像变换后即得到 OFD 页面 mm 坐标，与文字对象边界处于同一坐标系。 */
-        AffineTransform device = deviceTransform();
-        if (pageBox == null || pageBox.getWidth() <= 0d || pageBox.getHeight() <= 0d) {
-            return new OfdClips(null, 0, true);
+        // 连续字形常常共享同一裁剪区，直接复用上次的解析结果
+        if (lastClipPath != null && lastClipPath.equals(clipping)) {
+            return lastClipResult;
         }
-        Area pageClip = new Area(clipping);
-        pageClip.intersect(new Area(pageBox));
+        OfdClips result = resolveClips(clipping);
+        lastClipPath = (Area) clipping.clone();
+        lastClipResult = result;
+        return result;
+    }
+
+    /**
+     * 计算一个裁剪路径在页面坐标系下的裁剪区与归属键
+     *
+     * @param clipping PDF 用户空间下的裁剪路径
+     * @return 裁剪区
+     */
+    private OfdClips resolveClips(Area clipping) {
+        if (clipping.isEmpty()) {
+            return new OfdClips(new Area(), ++clipKeyCounter, false);
+        }
+        if (pageBox == null || pageBox.getWidth() <= 0d || pageBox.getHeight() <= 0d || pageTransform == null) {
+            return FULL_PAGE_CLIPS;
+        }
+        Area pageClip = clipping.createTransformedArea(pageTransform);
+        Area pageRect = new Area(pageTransform.createTransformedShape(pageBox));
+        pageClip.intersect(pageRect);
         if (pageClip.isEmpty()) {
-            return new OfdClips(null, 0, true);
+            return new OfdClips(pageClip, ++clipKeyCounter, false);
         }
-        if (pageClip.getBounds2D().getWidth() >= pageBox.getWidth() - 1e-6d
-                && pageClip.getBounds2D().getHeight() >= pageBox.getHeight() - 1e-6d) {
-            return new OfdClips(null, 0, true);
+        Rectangle2D pageBounds = pageRect.getBounds2D();
+        Rectangle2D clipBounds = pageClip.getBounds2D();
+        final double tolerance = 1e-6d;
+        if (clipBounds.getWidth() >= pageBounds.getWidth() - tolerance
+                && clipBounds.getHeight() >= pageBounds.getHeight() - tolerance) {
+            return FULL_PAGE_CLIPS;
         }
-        // 暂不写 Clips（见方法开头说明）
-        return new OfdClips(null, 0, true);
-    }
-
-    /**
-     * 把一个裁剪区转换为 OFD Area 的外接矩形加上按该矩形起画的图形命令
-     * <p>
-     * OFD 查看器在绘制裁剪路径时按 {@code Boundary} 尺寸建立对象空间，路径命令是相对 Boundary 左上角的坐标；
-     * 这里把路径平移到 Boundary 原点（以左上角对齐），保证任何查看器都能按规范得到同一裁剪形状。
-     *
-     * @param clips 裁剪集合
-     * @param area  页面坐标系下的裁剪区域，单位 mm
-     */
-    private void addClip(Clips clips, java.awt.geom.Area area) {
-        java.awt.geom.Rectangle2D box = area.getBounds2D();
-        if (box.getWidth() <= 0d || box.getHeight() <= 0d) {
-            return;
-        }
-        StringBuilder data = new StringBuilder();
-        PathIterator it = area.getPathIterator(null);
-        double[] c = new double[6];
-        double firstX = 0d;
-        double firstY = 0d;
-        while (!it.isDone()) {
-            int seg = it.currentSegment(c);
-            switch (seg) {
-                case PathIterator.SEG_MOVETO:
-                    firstX = c[0] - box.getMinX();
-                    firstY = c[1] - box.getMinY();
-                    data.append("M ").append(fmt(firstX)).append(' ').append(fmt(firstY)).append(' ');
-                    break;
-                case PathIterator.SEG_LINETO:
-                    if (Math.abs(c[0] - box.getMinX() - firstX) <= 1e-6 && Math.abs(c[1] - box.getMinY() - firstY) <= 1e-6) {
-                        break;
-                    }
-                    data.append("L ").append(fmt(c[0] - box.getMinX())).append(' ').append(fmt(c[1] - box.getMinY())).append(' ');
-                    break;
-                case PathIterator.SEG_QUADTO:
-                    data.append('Q').append(' ').append(fmt(c[0] - box.getMinX())).append(' ').append(fmt(c[1] - box.getMinY()))
-                            .append(' ').append(fmt(c[2] - box.getMinX())).append(' ').append(fmt(c[3] - box.getMinY())).append(' ');
-                    break;
-                case PathIterator.SEG_CUBICTO:
-                    data.append('B').append(' ').append(fmt(c[0] - box.getMinX())).append(' ').append(fmt(c[1] - box.getMinY()))
-                            .append(' ').append(fmt(c[2] - box.getMinX())).append(' ').append(fmt(c[3] - box.getMinY()))
-                            .append(' ').append(fmt(c[4] - box.getMinX())).append(' ').append(fmt(c[5] - box.getMinY())).append(' ');
-                    break;
-                default:
-                    break;
-            }
-            it.next();
-        }
-        if (data.length() == 0) {
-            return;
-        }
-        data.append("C ");
-        CT_Path clipPath = new CT_Path()
-                .setAbbreviatedData(new AbbreviatedData(AbbreviatedData.parse(data.toString().trim())))
-                .setFill(true)
-                .setStroke(false);
-        clipPath.setBoundary(new ST_Box(
-                Math.round(box.getMinX() * 1000d) / 1000d,
-                Math.round(box.getMinY() * 1000d) / 1000d,
-                Math.round(box.getWidth() * 1000d) / 1000d,
-                Math.round(box.getHeight() * 1000d) / 1000d));
-        clipPath.setObjID(pageGraphics.newObjectId());
-        org.ofdrw.core.pageDescription.clips.Area ofdArea = new org.ofdrw.core.pageDescription.clips.Area()
-                .setClipObj(clipPath);
-        clips.addClip(new CT_Clip().addArea(ofdArea));
-    }
-
-
-    /**
-     * 页面内的新对象 ID
-     *
-     * @return 对象 ID
-     */
-    private ST_ID newObjectId() {
-        return pageGraphics.newObjectId();
-    }
-
-    /**
-     * 数值格式化为 3 位小数
-     *
-     * @param v 数值
-     * @return 文本
-     */
-    private static String fmt(double v) {
-        String t = String.format(java.util.Locale.ROOT, "%.3f", v);
-        return t.contains(".") ? t.replaceAll("0+$", "").replaceAll("\\.$", "") : t;
+        return new OfdClips(pageClip, ++clipKeyCounter, false);
     }
 
     /**
@@ -1094,11 +1052,11 @@ public final class OfdPageDrawer extends PageDrawer {
      */
     private static final class OfdClips {
         /**
-         * OFD 裁剪区
+         * 页面坐标系下的裁剪区（单位 mm，y 向下）；null 表示不裁剪
          */
-        final Clips clips;
+        final Area area;
         /**
-         * 归属键（裁剪区内容哈希），用于判断 run 是否需要因裁剪变化而 flush
+         * 归属键，用于判断 run 是否需要因裁剪变化而 flush
          */
         final int key;
 
@@ -1107,12 +1065,12 @@ public final class OfdPageDrawer extends PageDrawer {
          */
         final boolean fullPage;
 
-        OfdClips(Clips clips, int key) {
-            this(clips, key, false);
+        OfdClips(Area area, int key) {
+            this(area, key, false);
         }
 
-        OfdClips(Clips clips, int key, boolean fullPage) {
-            this.clips = clips;
+        OfdClips(Area area, int key, boolean fullPage) {
+            this.area = area;
             this.key = key;
             this.fullPage = fullPage;
         }
@@ -1254,7 +1212,7 @@ public final class OfdPageDrawer extends PageDrawer {
         runStyle = null;
         runClipKey = 0;
         runClipFullPage = false;
-        runClipElement = null;
+        runClipArea = null;
         if (current.size() == 0) {
             return;
         }
